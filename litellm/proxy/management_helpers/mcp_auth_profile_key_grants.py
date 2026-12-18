@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups
 from litellm.proxy.management_helpers.object_permission_utils import (
     ObjectPermissionUpsert,
     prepare_object_permission_upsert,
@@ -34,6 +35,8 @@ class GrantedKeyWriter:
     client: "PrismaClient"
     permission: ObjectPermissionUpsert
     grants: Mapping[str, str]
+    budget: Mapping[str, object] | None
+    groups: tuple[str, ...]
 
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
         from prisma.errors import UniqueViolationError
@@ -49,10 +52,14 @@ class GrantedKeyWriter:
                 )
                 if written != 1:
                     raise HTTPException(status_code=409, detail="Could not save MCP grants. Retry key creation.")
-                return await tx.litellm_verificationtoken.create(
+                if self.budget is not None:
+                    await tx.litellm_budgettable.create(data=self.budget)
+                key: Final = await tx.litellm_verificationtoken.create(
                     data={**data, "object_permission_id": row.object_permission_id},
                     include={"litellm_budget_table": True},
                 )
+                await attach_new_key_to_groups(tx, key.token, self.groups)
+                return key
         except UniqueViolationError as exc:
             raise HTTPException(status_code=409, detail="A key with this value already exists.") from exc
 
@@ -62,6 +69,7 @@ async def granted_key_writer(
     data: GenerateKeyRequest,
     fields: Mapping[str, object],
     grants: Mapping[str, str],
+    budget: Mapping[str, object] | None,
     team_org_id: str | None,
 ) -> GrantedKeyWriter:
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
@@ -79,6 +87,7 @@ async def granted_key_writer(
         team_id=data.team_id,
         org_id=data.organization_id or team_org_id,
         agent_id=data.agent_id,
+        access_group_ids=data.access_group_ids or [],
         object_permission=LiteLLM_ObjectPermissionTable.model_validate(
             {**fields, "object_permission_id": permission.object_permission_id}
         ),
@@ -98,4 +107,4 @@ async def granted_key_writer(
         raise HTTPException(status_code=400, detail=f"Unknown or unusable auth profile for MCP server '{server_id}'.")
 
     canonical: Final = {server_id: profile_id(server_id) for server_id in grants}
-    return GrantedKeyWriter(client, permission, canonical)
+    return GrantedKeyWriter(client, permission, canonical, budget, tuple(dict.fromkeys(data.access_group_ids or ())))
