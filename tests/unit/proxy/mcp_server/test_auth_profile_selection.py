@@ -268,7 +268,11 @@ _DEFAULT_CREDENTIALS: Final = MappingProxyType(
     }
 )
 _CLEARED_BY_EVERY_PROFILE: Final = (
-    *(name for name in _DEFAULT_TEXT_FIELDS if name not in ("client_id", "client_secret", "token_url")),
+    *(
+        name
+        for name in _DEFAULT_TEXT_FIELDS
+        if name not in ("client_id", "client_secret", "token_url", "configured_token_url")
+    ),
     "env_vars",
 )
 
@@ -304,6 +308,7 @@ def test_a_static_profile_replaces_the_default_credential_and_clears_the_oauth_c
         "client_id",
         "client_secret",
         "token_url",
+        "configured_token_url",
         "scopes",
         "token_endpoint_auth_method",
     )
@@ -321,6 +326,7 @@ def test_a_client_credentials_profile_supplies_the_oauth_fields_and_drops_the_de
         applied.client_id,
         applied.client_secret,
         applied.effective_token_url,
+        applied.configured_token_url,
         applied.scopes,
         applied.token_endpoint_auth_method,
         applied.authentication_token,
@@ -331,6 +337,7 @@ def test_a_client_credentials_profile_supplies_the_oauth_fields_and_drops_the_de
         "client_credentials",
         "ops-client",
         "ops-secret",
+        "https://issuer.example/token",
         "https://issuer.example/token",
         ["read", "write"],
         "client_secret_basic",
@@ -444,16 +451,14 @@ async def test_resolving_a_server_reports_why_the_granted_profile_is_unusable(
 
 
 @pytest.mark.asyncio
-async def test_unreadable_grants_fail_only_the_servers_with_profiles(caplog: pytest.LogCaptureFixture) -> None:
+async def test_unreadable_grants_can_hide_a_required_profile_even_on_a_plain_server() -> None:
     source: Final = _Source(UnreadableGrants())
     plain: Final = _server("plain", profiles=())
     profiled: Final = _server("profiled")
-    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
-        resolutions: Final = await resolve_effective_servers((plain, profiled), None, source)
-    assert resolutions.usable == (plain,)
-    assert resolutions.left_out == ((profiled, UnreadableGrants()),)
-    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "plain:" not in warnings[0] and "profiled:" in warnings[0]
+    resolutions: Final = await resolve_effective_servers((plain, profiled), None, source)
+    assert resolutions.usable == ()
+    assert resolutions.left_out == ((plain, UnreadableGrants()), (profiled, UnreadableGrants()))
+    assert source.calls == [None]
 
 
 @pytest.mark.asyncio
@@ -465,20 +470,16 @@ async def test_every_left_out_server_is_named_in_one_warning_and_the_outcomes_ke
         resolutions: Final = await resolve_effective_servers(servers, None, _Source(UnreadableGrants()))
     assert [resolution.server for resolution in resolutions.outcomes] == list(servers)
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert (
-        len(warnings) == 1
-        and "plain:" not in warnings[0]
-        and all(f"{name}:" in warnings[0] for name in ("a", "b", "c"))
-    )
+    assert len(warnings) == 1 and all(f"{name}:" in warnings[0] for name in ("a", "plain", "b", "c"))
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_skips_grant_reads_and_uses_default() -> None:
+async def test_removing_the_last_profile_refuses_only_the_named_grant() -> None:
     server: Final = _server(profiles=())
-    assert (
-        await resolve_effective_server(server, UserAPIKeyAuth(user_id="first", agent_id="agent-1"), _ForbiddenSource())
-        is server
-    )
+    source: Final = _Source((_grants({"tickets": "Reader"}), _grants({"tickets": "default"})))
+    assert await resolve_effective_server(server, None, source) == MissingProfile("tickets", "Reader")
+    assert await resolve_effective_server(server, None, _Source(())) is server
+    assert await resolve_effective_server(server, None, _Source((_grants({"tickets": "default"}),))) is server
 
 
 @pytest.mark.asyncio

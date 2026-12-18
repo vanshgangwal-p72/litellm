@@ -28,7 +28,6 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CLEARED_BY_PROFILE: Final = MappingProxyType(
     {
-        "configured_token_url": None,
         "authorization_url": None,
         "configured_authorization_url": None,
         "registration_url": None,
@@ -140,10 +139,6 @@ def _has_credential(server_id: str, profile: MCPAuthProfile) -> bool:
     return profile_credentials_error(server_id, (profile,)) is None
 
 
-def has_auth_profiles(server: MCPServer) -> bool:
-    return server.additional_auth is not None or server.auth_profiles_unreadable
-
-
 def _takes_profiles(server: MCPServer) -> bool:
     return server.transport != MCPTransport.stdio and not server.is_byok and not server.spec_path
 
@@ -178,6 +173,7 @@ def _credential_fields(profile: MCPAuthProfile) -> Mapping[str, object]:
                 "client_id": None,
                 "client_secret": None,
                 "token_url": None,
+                "configured_token_url": None,
                 "scopes": None,
                 "token_endpoint_auth_method": None,
             }
@@ -189,6 +185,7 @@ def _credential_fields(profile: MCPAuthProfile) -> Mapping[str, object]:
                 "client_id": _plain(profile.client_id),
                 "client_secret": _plain(profile.client_secret),
                 "token_url": profile.token_url,
+                "configured_token_url": profile.token_url,
                 "scopes": None if profile.scopes is None else list(profile.scopes),
                 "token_endpoint_auth_method": profile.token_endpoint_auth_method,
             }
@@ -343,8 +340,9 @@ async def resolve_effective_server(
     *,
     preflight_token: bool = True,
 ) -> MCPServer | UnusableProfile:
-    if server.uses_auth_profile or not has_auth_profiles(server):
+    if server.uses_auth_profile:
         return server
+    # A key can still name a profile after the last one was removed.
     carriers: Final = await _read_grants(caller, source)
     if isinstance(carriers, UnreadableGrants):
         return carriers
